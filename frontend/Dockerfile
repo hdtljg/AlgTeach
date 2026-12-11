@@ -1,7 +1,10 @@
 FROM node@sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293 AS deps
 WORKDIR /app
 COPY package.json package-lock.json ./
-RUN npm ci --registry=https://registry.npmmirror.com --maxsockets=1 --fetch-retries=8 --fetch-retry-factor=2 --fetch-retry-mintimeout=5000 --fetch-retry-maxtimeout=180000 --fetch-timeout=180000
+RUN --mount=type=cache,target=/root/.npm,sharing=locked \
+    npm ci --registry=https://registry.npmjs.org --maxsockets=4 \
+    --fetch-retries=4 --fetch-retry-factor=2 --fetch-retry-mintimeout=2000 \
+    --fetch-retry-maxtimeout=15000 --fetch-timeout=120000 --no-audit --no-fund
 FROM node@sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293 AS builder
 WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules

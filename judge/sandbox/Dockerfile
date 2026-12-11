@@ -22,7 +22,9 @@ COPY --from=go-judge /opt/go-judge /opt/go-judge
 COPY mount.yaml /root/.hydro/mount.yaml
 COPY entrypoint.sh /entrypoint.sh
 
-RUN chmod +x /entrypoint.sh /opt/go-judge \
+RUN sed -i 's/\r$//' /entrypoint.sh \
+    && sh -n /entrypoint.sh \
+    && chmod +x /entrypoint.sh /opt/go-judge \
     && mkdir -p /judge-data /tmp/go-judge
 
 EXPOSE 5050
