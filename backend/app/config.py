@@ -27,11 +27,18 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+asyncpg://codeatlas:codeatlas-dev-password@localhost:5432/codeatlas"
     redis_url: str = "redis://localhost:6379/0"
     ephemeral_redis_url: str = "redis://localhost:6380/0"
-    agent_max_tool_rounds: int = 2
-    agent_max_tool_calls: int = 4
     agent_max_model_calls: int = 4
-    agent_tool_timeout_seconds: int = 15
+    agent_max_model_calls_with_tools: int = 12
+    agent_max_tool_calls: int = 12
+    agent_max_tool_rounds: int = 8
+    agent_tool_timeout_seconds: int = 20
+    agent_verify_timeout_seconds: int = 120
+    agent_max_output_tokens: int = 8192
+    agent_tool_result_max_chars: int = 8000
+    agent_tools_enabled: bool = True
+    retrieval_timeout_seconds: int = 15
     agent_active_timeout_seconds: int = 180
+    agent_tool_active_timeout_seconds: int = 300
     agent_checkpoint_retention_seconds: int = 86400
     agent_context_wait_seconds: int = 604800
     jwt_secret_key: str = "replace-me"
@@ -50,9 +57,6 @@ class Settings(BaseSettings):
     embedding_dimensions: int = 1024
     embedding_batch_size: int = 10
     embedding_max_input_chars: int = 12_000
-    reranker_base_url: str = ""
-    reranker_api_key: str = ""
-    reranker_model: str = ""
     model_credential_encryption_key: str = ""
     max_upload_size_bytes: int = 20 * 1024 * 1024
     max_extracted_text_chars: int = 2_000_000
@@ -64,9 +68,36 @@ class Settings(BaseSettings):
     chat_history_max_messages: int = 30
     chat_history_max_chars: int = 60_000
     rag_context_max_chars: int = 40_000
+    material_candidates: int = 20
+    material_keep: int = 8
+    material_per_document: int = 3
+    code_candidates: int = 12
+    code_keep: int = 3
+    code_style_max_chars: int = 6_000
+    style_sample_chunks: int = 50
+    style_cache_seconds: int = 600
+    rate_limit_enabled: bool = True
+    auth_rate_limit_per_minute: int = 10
     avatar_max_size_bytes: int = 2 * 1024 * 1024
     allowed_document_extensions: set[str] = set(DOCUMENT_MIME_TYPES)
     frontend_url: str = "http://localhost:3000"
+
+    # Online judge. The worker runs as a separate container and talks to go-judge
+    # over the internal compose network; the API never executes user code.
+    judge_bucket: str = "codeatlas-judge"
+    judge_sandbox_url: str = "http://localhost:5050"
+    judge_sandbox_token: str = ""
+    judge_cache_dir: str = "/tmp/codeatlas-judge"
+    judge_parallelism: int = 2
+    judge_testcases_max: int = 100
+    judge_total_time_limit_seconds: int = 60
+    judge_code_max_bytes: int = 64 * 1024
+    judge_output_max_bytes: int = 32 * 1024 * 1024
+    judge_file_max_bytes: int = 20 * 1024 * 1024
+    judge_problem_data_max_bytes: int = 200 * 1024 * 1024
+    judge_zip_max_bytes: int = 100 * 1024 * 1024
+    problem_share_max_bytes: int = 20 * 1024 * 1024
+    problem_share_default_expire_days: int = 30
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore", case_sensitive=False)
 
@@ -85,7 +116,14 @@ class Settings(BaseSettings):
             raise ValueError("JWT_SECRET_KEY must not be empty")
         return value
 
-    @field_validator("agent_max_tool_rounds", "agent_max_tool_calls", "agent_max_model_calls", "agent_tool_timeout_seconds", "agent_active_timeout_seconds", "agent_checkpoint_retention_seconds", "agent_context_wait_seconds", "embedding_dimensions", "embedding_batch_size", "embedding_max_input_chars", "max_upload_size_bytes", "max_extracted_text_chars", "document_job_max_attempts", "document_job_timeout_seconds", "embedding_max_retries", "chat_history_max_messages", "chat_history_max_chars", "rag_context_max_chars", "avatar_max_size_bytes", "refresh_token_retention_days")
+    @field_validator("auth_rate_limit_per_minute")
+    @classmethod
+    def validate_auth_rate_limit(cls, value: int) -> int:
+        if value < 0:
+            raise ValueError("AUTH_RATE_LIMIT_PER_MINUTE must not be negative")
+        return value
+
+    @field_validator("agent_max_model_calls", "agent_max_model_calls_with_tools", "agent_max_tool_calls", "agent_max_tool_rounds", "agent_tool_timeout_seconds", "agent_verify_timeout_seconds", "agent_max_output_tokens", "agent_tool_result_max_chars", "retrieval_timeout_seconds", "agent_active_timeout_seconds", "agent_tool_active_timeout_seconds", "agent_checkpoint_retention_seconds", "agent_context_wait_seconds", "embedding_dimensions", "embedding_batch_size", "embedding_max_input_chars", "max_upload_size_bytes", "max_extracted_text_chars", "document_job_max_attempts", "document_job_timeout_seconds", "embedding_max_retries", "chat_history_max_messages", "chat_history_max_chars", "rag_context_max_chars", "material_candidates", "material_keep", "material_per_document", "code_candidates", "code_keep", "code_style_max_chars", "style_sample_chunks", "style_cache_seconds", "avatar_max_size_bytes", "refresh_token_retention_days", "judge_parallelism", "judge_testcases_max", "judge_total_time_limit_seconds", "judge_code_max_bytes", "judge_output_max_bytes", "judge_file_max_bytes", "judge_problem_data_max_bytes", "judge_zip_max_bytes", "problem_share_max_bytes", "problem_share_default_expire_days")
     @classmethod
     def validate_positive_limits(cls, value: int, info) -> int:
         if value is None:

@@ -1,10 +1,9 @@
-import type { Citation, RetrievalStatus } from "../components/CitationPanel";
+﻿import type { Citation, RetrievalStatus, RetrievalSummary } from "./chat/types";
 import { reduceAgentEvent, runErrorMessage, type AgentStep } from "./agent-events";
 
 export type StreamPayload = {
   sequence?: number;
   step_id?: string;
-  tool?: string;
   count?: number;
   code?: string;
   message_id?: string;
@@ -13,6 +12,15 @@ export type StreamPayload = {
   status?: string;
   items?: Citation[];
   message?: string;
+  tool_summary?: Record<string, unknown> | null;
+  tool?: string;
+  title?: string;
+  summary?: Record<string, unknown>;
+  materials?: RetrievalSummary["materials"];
+  code_pool?: RetrievalSummary["code"];
+  reranked?: boolean;
+  fallback?: string;
+  elapsed_ms?: number;
 };
 
 export type RunView = {
@@ -23,14 +31,17 @@ export type RunView = {
   snapshotSequence: number;
   steps: AgentStep[];
   retrievalStatus: RetrievalStatus;
+  retrieval: RetrievalSummary | null;
   citations: Citation[];
+  toolSummary: Record<string, unknown> | null;
   disconnected: boolean;
 };
 
 export function emptyRunView(): RunView {
   return {
     runId: "", status: "", answer: "", snapshotSequence: 0,
-    steps: [], retrievalStatus: "not_requested", citations: [], disconnected: false,
+    steps: [], retrievalStatus: "not_requested", retrieval: null, citations: [],
+    toolSummary: null, disconnected: false,
   };
 }
 
@@ -58,7 +69,8 @@ export function updateAssistantMessage<T extends {
   return messages.map(item => {
     if (item.role !== "assistant" || (item.id && item.id !== view.messageId)) return item;
     return { ...item, ...(view.messageId ? { id: view.messageId } : {}),
-      content: view.answer, status: view.status };
+      content: view.answer, status: view.status,
+      ...(view.toolSummary ? { tool_summary: view.toolSummary } : {}) };
   });
 }
 
@@ -81,8 +93,17 @@ export function reduceRunFrame(state: RunView, event: string, data: StreamPayloa
     next.status = "running";
   } else if (event === "retrieval.completed") {
     next.retrievalStatus = (data.status || "ok") as RetrievalStatus;
+    next.retrieval = {
+      status: next.retrievalStatus,
+      materials: data.materials,
+      code: data.code_pool,
+      reranked: data.reranked,
+      fallback: data.fallback,
+      elapsed_ms: data.elapsed_ms,
+    };
   } else if (event === "message.final") {
     next.answer = data.content || state.answer;
+    next.toolSummary = data.tool_summary || state.toolSummary;
   } else if (event === "citations.validated") {
     next.citations = data.items || [];
   } else if (event === "run.interrupted") {

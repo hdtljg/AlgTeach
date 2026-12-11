@@ -34,7 +34,6 @@ class User(Base):
     nickname: Mapped[str] = mapped_column(String(80))
     avatar_url: Mapped[str | None] = mapped_column(String(500))
     auth_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default=text("1"))
-    default_chat_model_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     def __init__(self, **kwargs):
@@ -56,7 +55,6 @@ class Conversation(Base):
     title: Mapped[str] = mapped_column(String(200), default="新对话")
     mode: Mapped[str] = mapped_column(String(30), default="normal")
     pinned: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
-    selected_chat_model_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
@@ -70,14 +68,15 @@ class Message(Base):
     content: Mapped[str] = mapped_column(String)
     status: Mapped[str] = mapped_column(String(20), default="completed")
     retrieved_chunk_ids: Mapped[list] = mapped_column(JSON, nullable=False, default=list, server_default=text("'[]'"))
-    model: Mapped[str | None] = mapped_column(String(100))
-    chat_model_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True, index=True)
+    model: Mapped[str | None] = mapped_column(String(200))
     model_name_snapshot: Mapped[str | None] = mapped_column(String(200))
     duration_ms: Mapped[int | None] = mapped_column()
-    first_token_latency_ms: Mapped[int | None] = mapped_column()
     problem_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("problems.id", ondelete="SET NULL"), index=True)
     mode: Mapped[str] = mapped_column(String(30), default="normal")
     solution_language: Mapped[str | None] = mapped_column(String(20))
+    # Compact record of tool actions taken for this answer, so follow-up turns
+    # and reloaded conversations can see what was created/changed.
+    tool_summary: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
@@ -85,14 +84,22 @@ class Problem(Base):
     __tablename__ = "problems"
     __table_args__ = (
         Index("ix_problems_owner_id", "owner_user_id"),
+        Index("ix_problems_owner_updated", "owner_user_id", "updated_at"),
         Index("ix_problems_source_difficulty", "source_type", "difficulty"),
-        Index("ix_problems_search_vector", "search_vector", postgresql_using="gin"),
+        Index(
+            "uq_problems_owner_display",
+            "owner_user_id",
+            "display_id",
+            unique=True,
+            postgresql_where=text("owner_user_id IS NOT NULL"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     owner_user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     source_type: Mapped[str] = mapped_column(String(20), nullable=False, default="system")
     slug: Mapped[str] = mapped_column(String(160), nullable=False, unique=True)
+    display_id: Mapped[int | None] = mapped_column(Integer)
     title: Mapped[str] = mapped_column(String(200), nullable=False)
     difficulty: Mapped[str] = mapped_column(String(30), nullable=False)
     tags: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
@@ -102,35 +109,119 @@ class Problem(Base):
     examples: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
     constraints: Mapped[str] = mapped_column(Text, nullable=False)
     supported_languages: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
-    search_vector: Mapped[str | None] = mapped_column(TSVECTOR)
+    time_limit_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=1000, server_default=text("1000"))
+    memory_limit_kb: Mapped[int] = mapped_column(Integer, nullable=False, default=262144, server_default=text("262144"))
+    judge_config: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    checker_type: Mapped[str] = mapped_column(String(20), nullable=False, default="default", server_default="default")
+    # Testdata lifecycle. Existing rows stay "unknown" (no badge); AI-generated
+    # data is "unverified" until a reference solution passes every case.
+    testdata_status: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="unknown", server_default=text("'unknown'")
+    )
+    testdata_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    testdata_verification_method: Mapped[str | None] = mapped_column(String(20))
+    testdata_error: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
+    def __init__(self, **kwargs):
+        kwargs.setdefault("time_limit_ms", 1000)
+        kwargs.setdefault("memory_limit_kb", 262144)
+        kwargs.setdefault("checker_type", "default")
+        kwargs.setdefault("testdata_status", "unknown")
+        super().__init__(**kwargs)
 
-class KnowledgeGroup(Base):
-    __tablename__ = "knowledge_groups"
-    __table_args__ = (Index("ix_knowledge_groups_user_id", "user_id"),)
+
+class ProblemFile(Base):
+    __tablename__ = "problem_files"
+    __table_args__ = (
+        Index("uq_problem_files_name", "problem_id", "kind", "filename", unique=True),
+        Index("ix_problem_files_problem_kind", "problem_id", "kind"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
-    name: Mapped[str] = mapped_column(String(100), nullable=False)
-    description: Mapped[str | None] = mapped_column(Text)
+    problem_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("problems.id", ondelete="CASCADE"), nullable=False)
+    kind: Mapped[str] = mapped_column(String(20), nullable=False)
+    filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    object_key: Mapped[str] = mapped_column(Text, nullable=False)
+    content_type: Mapped[str] = mapped_column(String(120), nullable=False, default="application/octet-stream")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class Submission(Base):
+    __tablename__ = "submissions"
+    __table_args__ = (
+        Index("ix_submissions_problem_created", "problem_id", "created_at"),
+        Index("ix_submissions_user_created", "user_id", "created_at"),
+        Index("ix_submissions_status_created", "status", "created_at"),
+        Index("ix_submissions_type_created", "type", "created_at"),
+        Index(
+            "ix_submissions_queue",
+            "status",
+            "created_at",
+            postgresql_where=text("status IN (0, 20, 21)"),
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    problem_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("problems.id", ondelete="CASCADE"), nullable=False)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    language: Mapped[str] = mapped_column(String(20), nullable=False)
+    code: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
+    score: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
+    time_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
+    memory_kb: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
+    compile_output: Mapped[str | None] = mapped_column(Text)
+    stdout: Mapped[str | None] = mapped_column(Text)
+    stderr: Mapped[str | None] = mapped_column(Text)
+    message: Mapped[str | None] = mapped_column(Text)
+    submission_type: Mapped[str] = mapped_column("type", String(10), nullable=False, default="submit", server_default="submit")
+    input: Mapped[str | None] = mapped_column(Text)
+    judge_node: Mapped[str | None] = mapped_column(String(100))
+    rejudge_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    judged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    locked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class SubmissionCase(Base):
+    __tablename__ = "submission_cases"
+    __table_args__ = (
+        Index("uq_submission_cases_no", "submission_id", "case_no", unique=True),
+        Index("ix_submission_cases_submission", "submission_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    submission_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("submissions.id", ondelete="CASCADE"), nullable=False)
+    case_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    subtask_id: Mapped[int | None] = mapped_column(Integer)
+    status: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    score: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    time_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    memory_kb: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    message: Mapped[str | None] = mapped_column(Text)
+    input_hash: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    output_hash: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+KNOWLEDGE_KINDS = ("material", "code")
 
 
 class Document(Base):
     __tablename__ = "documents"
     __table_args__ = (
-        Index("ix_documents_user_group_updated", "user_id", "group_id", "updated_at"),
-        Index("ix_documents_user_scope_updated", "user_id", "scope", "updated_at"),
+        Index("ix_documents_user_kind_updated", "user_id", "kind", "updated_at"),
         Index("ix_documents_user_id", "user_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
-    group_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("knowledge_groups.id", ondelete="SET NULL"), nullable=True)
-    scope: Mapped[str] = mapped_column(String(20), nullable=False, default="long_term", server_default="long_term")
+    kind: Mapped[str] = mapped_column(String(20), nullable=False, default="material", server_default="material")
     title: Mapped[str] = mapped_column(String(200), nullable=False)
     filename: Mapped[str] = mapped_column(String(255), nullable=False, default="", server_default="")
     current_version_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
@@ -212,16 +303,40 @@ class Citation(Base):
     chunk_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("document_chunks.id", ondelete="SET NULL"), nullable=True)
     chunk_id_snapshot: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
     document_id_snapshot: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
-    group_name_snapshot: Mapped[str | None] = mapped_column(String(100))
+    document_kind_snapshot: Mapped[str | None] = mapped_column(String(20))
     quote: Mapped[str] = mapped_column(Text, nullable=False)
     score: Mapped[float] = mapped_column(Float, nullable=False, default=0)
     rank: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     locator: Mapped[dict] = mapped_column(JSON, default=dict)
     is_valid: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     validation_error: Mapped[str | None] = mapped_column(String(120))
-    source_scope: Mapped[str] = mapped_column(String(20), nullable=False, default="long_term", server_default="long_term")
     document_title_snapshot: Mapped[str | None] = mapped_column(String(200))
     original_filename_snapshot: Mapped[str | None] = mapped_column(String(255))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class MessageSource(Base):
+    """Documents that a single assistant answer actually read.
+
+    Rows are snapshots: the document may be deleted later, and the conversation
+    file panel must keep showing what was involved. No foreign key is declared
+    for ``document_id`` on purpose.
+    """
+
+    __tablename__ = "message_sources"
+    __table_args__ = (
+        Index("ix_message_sources_message_id", "message_id"),
+        Index("uq_message_sources_message_document", "message_id", "document_id", "kind", unique=True),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    message_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("messages.id", ondelete="CASCADE"), nullable=False)
+    document_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    kind: Mapped[str] = mapped_column(String(20), nullable=False)
+    title_snapshot: Mapped[str | None] = mapped_column(String(200))
+    filename_snapshot: Mapped[str | None] = mapped_column(String(255))
+    cited: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    best_score: Mapped[float] = mapped_column(Float, nullable=False, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
@@ -257,39 +372,6 @@ class DocumentJob(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
-class ModelConnection(Base):
-    __tablename__ = "model_connections"
-    __table_args__ = (Index("ix_model_connections_user_updated", "user_id", "updated_at"),)
-
-    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
-    name: Mapped[str] = mapped_column(String(100), nullable=False)
-    base_url: Mapped[str] = mapped_column(Text, nullable=False)
-    api_key_ciphertext: Mapped[str] = mapped_column(Text, nullable=False)
-    api_key_nonce: Mapped[str] = mapped_column(String(100), nullable=False)
-    status: Mapped[str] = mapped_column(String(20), nullable=False, default="active", server_default="active")
-    last_error: Mapped[str | None] = mapped_column(Text)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
-
-
-class ChatModel(Base):
-    __tablename__ = "chat_models"
-    __table_args__ = (Index("ix_chat_models_connection_status", "connection_id", "status"),)
-
-    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    connection_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("model_connections.id", ondelete="CASCADE"), nullable=False)
-    name: Mapped[str] = mapped_column(String(200), nullable=False)
-    source: Mapped[str] = mapped_column(String(20), nullable=False, default="manual")
-    status: Mapped[str] = mapped_column(String(20), nullable=False, default="unverified", server_default="unverified")
-    verification_error: Mapped[str | None] = mapped_column(Text)
-    last_tested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    capabilities: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict, server_default=text("'{}'"))
-    context_window_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
-
-
 class ChatRun(Base):
     __tablename__ = "chat_runs"
     __table_args__ = (
@@ -302,7 +384,6 @@ class ChatRun(Base):
     conversation_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False)
     message_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("messages.id", ondelete="CASCADE"), nullable=False)
     user_message_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("messages.id", ondelete="CASCADE"), nullable=False)
-    chat_model_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("chat_models.id", ondelete="CASCADE"), nullable=False)
     status: Mapped[str] = mapped_column(String(30), nullable=False, default="queued")
     owner: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
     locked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -318,34 +399,107 @@ class ChatRun(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
-class EmbeddingConfig(Base):
-    __tablename__ = "embedding_configs"
-    __table_args__ = (Index("ix_embedding_configs_user_id", "user_id", unique=True),)
+class ModelConfig(Base):
+    __tablename__ = "model_configs"
+    __table_args__ = (
+        Index("ix_model_configs_user_kind", "user_id", "kind"),
+        Index("uq_model_configs_enabled_kind", "user_id", "kind", unique=True, postgresql_where=text("enabled")),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
-    api_key_ciphertext: Mapped[str] = mapped_column(Text, nullable=False)
-    api_key_nonce: Mapped[str] = mapped_column(String(100), nullable=False)
-    model_name: Mapped[str] = mapped_column(String(120), nullable=False)
-    status: Mapped[str] = mapped_column(String(20), nullable=False, default="unverified", server_default="unverified")
-    verification_error: Mapped[str | None] = mapped_column(Text)
-    last_tested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
-
-
-class RerankerConfig(Base):
-    __tablename__ = "reranker_configs"
-    __table_args__ = (Index("ix_reranker_configs_user_id", "user_id", unique=True),)
-
-    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    kind: Mapped[str] = mapped_column(String(20), nullable=False)
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
     base_url: Mapped[str] = mapped_column(Text, nullable=False)
+    model_name: Mapped[str] = mapped_column(String(200), nullable=False)
     api_key_ciphertext: Mapped[str] = mapped_column(Text, nullable=False)
     api_key_nonce: Mapped[str] = mapped_column(String(100), nullable=False)
-    model_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    context_window_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="unverified", server_default="unverified")
     verification_error: Mapped[str | None] = mapped_column(Text)
+    usability_status: Mapped[str] = mapped_column(String(20), nullable=False, default="unverified", server_default="unverified")
+    usability_error: Mapped[str | None] = mapped_column(Text)
+    usability_tested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Tool calling is an optional capability: a model that cannot complete a
+    # tool round-trip stays usable for plain chat and is labelled "chat only".
+    tool_capability: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="unknown", server_default=text("'unknown'")
+    )
+    tool_probe_error: Mapped[str | None] = mapped_column(Text)
+    tool_tested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_tested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class ToolInvocation(Base):
+    """One executed tool call, used for audit and crash-safe idempotency.
+
+    Arguments are stored as a hash and a small summary rather than the full
+    payload: a problem statement may contain text copied from a temporary file,
+    and the audit log must not become a second copy of it.
+    """
+
+    __tablename__ = "tool_invocations"
+    __table_args__ = (
+        Index("uq_tool_invocations_run_call", "run_id", "tool_call_id", unique=True),
+        Index("ix_tool_invocations_message", "message_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    run_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("chat_runs.id", ondelete="CASCADE"), nullable=False)
+    message_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("messages.id", ondelete="CASCADE"), nullable=False)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    tool_call_id: Mapped[str] = mapped_column(String(120), nullable=False)
+    tool_name: Mapped[str] = mapped_column(String(80), nullable=False)
+    arguments_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    arguments_summary: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="running")
+    result: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ProblemShare(Base):
+    """An immutable snapshot of a problem, addressable by a short code."""
+
+    __tablename__ = "problem_shares"
+    __table_args__ = (
+        Index("ix_problem_shares_owner", "owner_user_id", "created_at"),
+        Index("ix_problem_shares_problem", "problem_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    owner_user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    problem_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("problems.id", ondelete="SET NULL"))
+    code: Mapped[str] = mapped_column(String(20), unique=True, nullable=False, index=True)
+    snapshot: Mapped[dict] = mapped_column(JSON, nullable=False)
+    include_testdata: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    testdata_prefix: Mapped[str | None] = mapped_column(String(500))
+    testdata_size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    import_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+
+class ToolAction(Base):
+    """A side effect that needs an explicit human decision (currently delete)."""
+
+    __tablename__ = "tool_actions"
+    __table_args__ = (
+        Index("ix_tool_actions_status", "status", "expires_at"),
+        Index("ix_tool_actions_message", "message_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    run_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("chat_runs.id", ondelete="CASCADE"), nullable=False)
+    message_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("messages.id", ondelete="CASCADE"), nullable=False)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    action: Mapped[str] = mapped_column(String(40), nullable=False)
+    payload: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="pending")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
